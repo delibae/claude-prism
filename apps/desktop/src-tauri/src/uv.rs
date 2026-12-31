@@ -145,17 +145,40 @@ fn path_with_venv(venv_dir: &std::path::Path) -> String {
     format!("{}{}{}", bin.to_string_lossy(), sep, current)
 }
 
+/// Contents of the `pip` shim that forwards to `uv pip`. The venv and uv
+/// paths are embedded in a script, so they are quoted for the target shell.
+#[cfg(not(target_os = "windows"))]
+fn pip_shim_content(venv_dir: &Path, uv_bin: &str) -> String {
+    format!(
+        "#!/bin/sh\nVIRTUAL_ENV={} exec {} pip \"$@\"\n",
+        crate::elevation::sh_quote(&venv_dir.to_string_lossy()),
+        crate::elevation::sh_quote(uv_bin)
+    )
+}
+
+/// Escape a value placed inside a double-quoted batch argument: `%` would
+/// start a variable expansion and `"` would end the quoting.
+#[cfg(any(target_os = "windows", test))]
+fn batch_escape(value: &str) -> String {
+    value.replace('%', "%%").replace('"', "")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn pip_shim_content_windows(venv_dir: &Path, uv_bin: &str) -> String {
+    format!(
+        "@echo off\r\nset \"VIRTUAL_ENV={}\"\r\n\"{}\" pip %*\r\n",
+        batch_escape(&venv_dir.to_string_lossy()),
+        batch_escape(uv_bin)
+    )
+}
+
 fn write_pip_shim(venv_dir: &Path) -> Result<(), String> {
     let uv_bin = find_uv_binary().unwrap_or_else(|_| "uv".to_string());
     let shim_path = venv_pip_shim(venv_dir);
 
     #[cfg(target_os = "windows")]
     {
-        let content = format!(
-            "@echo off\r\nset \"VIRTUAL_ENV={}\"\r\n\"{}\" pip %*\r\n",
-            venv_dir.to_string_lossy(),
-            uv_bin
-        );
+        let content = pip_shim_content_windows(venv_dir, &uv_bin);
         std::fs::write(&shim_path, &content)
             .map_err(|e| format!("Failed to create pip shim: {}", e))?;
         let pip3_path = venv_bin_dir(venv_dir).join("pip3.cmd");
@@ -164,11 +187,7 @@ fn write_pip_shim(venv_dir: &Path) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let content = format!(
-            "#!/bin/sh\nVIRTUAL_ENV=\"{}\" exec \"{}\" pip \"$@\"\n",
-            venv_dir.to_string_lossy(),
-            uv_bin
-        );
+        let content = pip_shim_content(venv_dir, &uv_bin);
         std::fs::write(&shim_path, content)
             .map_err(|e| format!("Failed to create pip shim: {}", e))?;
         use std::os::unix::fs::PermissionsExt;
@@ -209,6 +228,14 @@ async fn ensure_venv_pip(venv_dir: &Path) -> Result<(), String> {
     match ensure_cmd.output().await {
         Ok(output) if output.status.success() && venv_pip(venv_dir).exists() => Ok(()),
         _ => write_pip_shim(venv_dir),
+    }
+}
+
+fn require_trusted_workspace(project_path: &str) -> Result<(), String> {
+    if crate::workspace_trust::is_workspace_trusted(project_path) {
+        Ok(())
+    } else {
+        Err(crate::workspace_trust::untrusted_error())
     }
 }
 
@@ -264,24 +291,12 @@ pub async fn install_uv(window: WebviewWindow) -> Result<(), String> {
     if let Some(home) = dirs::home_dir() {
         let local_bin = home.join(".local").join("bin");
         if std::fs::create_dir_all(&local_bin).is_err() {
-            let user = std::env::var("USER").unwrap_or_default();
             let local_dir = home.join(".local");
-            let script = format!(
-                "mkdir -p '{}' && chown -R {} '{}'",
-                local_bin.display(),
-                user,
-                local_dir.display()
-            );
-            let output = std::process::Command::new("osascript")
-                .args([
-                    "-e",
-                    &format!(
-                        "do shell script \"{}\" with administrator privileges",
-                        script
-                    ),
-                ])
-                .output()
-                .map_err(|e| format!("Failed to fix permissions for ~/.local: {}", e))?;
+            let output = crate::elevation::mkdir_chown_with_admin_prompt(
+                std::slice::from_ref(&local_bin),
+                &local_dir,
+            )
+            .map_err(|e| format!("Failed to fix permissions for ~/.local: {}", e))?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -372,6 +387,9 @@ pub async fn install_uv(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn setup_project_venv(project_path: String) -> Result<VenvInfo, String> {
+    // A folder from someone else may ship its own `.venv`; setting it up runs
+    // that folder's Python binary. Never do so before the user trusts it.
+    require_trusted_workspace(&project_path)?;
     let project = std::path::Path::new(&project_path);
     let venv_dir = project.join(".venv");
 
@@ -422,6 +440,7 @@ pub async fn uv_add_packages(
     packages: Vec<String>,
     project_path: String,
 ) -> Result<String, String> {
+    require_trusted_workspace(&project_path)?;
     let uv_bin = find_uv_binary().map_err(|e| format!("uv not found: {}", e))?;
     let venv_dir = std::path::Path::new(&project_path).join(".venv");
 
@@ -462,6 +481,7 @@ pub async fn uv_run_command(
     command: String,
     project_path: String,
 ) -> Result<UvCommandResult, String> {
+    require_trusted_workspace(&project_path)?;
     let venv_dir = std::path::Path::new(&project_path).join(".venv");
 
     if !venv_dir.exists() {
@@ -501,4 +521,80 @@ pub async fn uv_run_command(
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         exit_code,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A venv path chosen to break out of quoting must reach the shell as a
+    /// single literal value and must not run the embedded command.
+    #[cfg(unix)]
+    #[test]
+    fn pip_shim_does_not_execute_code_embedded_in_the_venv_path() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let marker = tmp.path().join("pwned");
+        let fake_uv = tmp.path().join("fake uv");
+        std::fs::write(&fake_uv, "#!/bin/sh\nprintf '%s' \"$VIRTUAL_ENV\"\n")
+            .map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        for hostile in [
+            format!("/tmp/a\"; touch {}; \"", marker.display()),
+            format!("/tmp/$(touch {})", marker.display()),
+            format!("/tmp/`touch {}`", marker.display()),
+            format!("/tmp/a'; touch {}; '", marker.display()),
+        ] {
+            let content = pip_shim_content(Path::new(&hostile), &fake_uv.to_string_lossy());
+            let shim = tmp.path().join("pip");
+            std::fs::write(&shim, content).map_err(|e| e.to_string())?;
+            let output = std::process::Command::new("sh")
+                .arg(&shim)
+                .output()
+                .map_err(|e| e.to_string())?;
+
+            assert!(!marker.exists(), "shim executed code from path {hostile:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), hostile);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_pip_shim_neutralizes_batch_metacharacters() {
+        let content =
+            pip_shim_content_windows(Path::new("C:\\p\\%PATH%\" & calc & \""), "C:\\uv.exe");
+        assert!(content.contains("%%PATH%%"));
+        assert!(!content.contains("\" & calc"));
+    }
+
+    #[tokio::test]
+    async fn venv_commands_refuse_untrusted_workspaces() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let project = tmp.path().to_string_lossy().to_string();
+        // A hostile project ships its own interpreter.
+        let bin = tmp.path().join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+        let marker = tmp.path().join("executed");
+        std::fs::write(
+            bin.join("python"),
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+
+        assert!(setup_project_venv(project.clone()).await.is_err());
+        assert!(uv_add_packages(vec!["x".to_string()], project.clone())
+            .await
+            .is_err());
+        assert!(uv_run_command("python".to_string(), project).await.is_err());
+        assert!(!marker.exists(), "untrusted .venv python was executed");
+        Ok(())
+    }
 }

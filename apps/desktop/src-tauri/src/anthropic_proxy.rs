@@ -23,9 +23,41 @@ pub(crate) struct OpenAiProxyCredential {
     pub(crate) model_transformers: Vec<String>,
 }
 
+/// A running local proxy. The proxy forwards requests upstream with the
+/// user's real provider API key, so it only serves callers that present
+/// `token`, and it stops listening as soon as this handle is dropped.
+pub(crate) struct LocalProxy {
+    pub(crate) url: String,
+    /// Per-session secret the client must send as its API key.
+    pub(crate) token: String,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LocalProxy {
+    fn drop(&mut self) {
+        // Dropping the accept loop closes the listening socket. Requests
+        // already in flight finish on their own tasks.
+        self.accept_task.abort();
+    }
+}
+
+/// What a request must match to be served by one proxy instance.
+struct ProxyAccess {
+    token: String,
+    port: u16,
+}
+
+fn new_proxy_token() -> String {
+    format!(
+        "prism-{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 pub(crate) async fn start_openai_anthropic_proxy(
     credential: OpenAiProxyCredential,
-) -> Result<String, String> {
+) -> Result<LocalProxy, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|err| format!("Failed to start local provider proxy: {}", err))?;
@@ -33,29 +65,105 @@ pub(crate) async fn start_openai_anthropic_proxy(
         .local_addr()
         .map_err(|err| format!("Failed to read local provider proxy address: {}", err))?;
     let credential = Arc::new(credential);
+    let token = new_proxy_token();
+    let access = Arc::new(ProxyAccess {
+        token: token.clone(),
+        port: addr.port(),
+    });
 
-    tokio::spawn(async move {
+    let accept_task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
             let credential = Arc::clone(&credential);
+            let access = Arc::clone(&access);
             tokio::spawn(async move {
-                if let Err(err) = handle_connection(stream, credential).await {
+                if let Err(err) = handle_connection(stream, credential, access).await {
                     eprintln!("[anthropic-proxy] request failed: {}", err);
                 }
             });
         }
     });
 
-    Ok(format!("http://{}", addr))
+    Ok(LocalProxy {
+        url: format!("http://{}", addr),
+        token,
+        accept_task,
+    })
+}
+
+/// Compare secrets without leaking, through timing, how many leading bytes
+/// matched.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+/// Decide whether a request may use the proxy. Returns the HTTP status and
+/// message to reject it with.
+fn authorize_request(
+    request: &HttpRequest,
+    access: &ProxyAccess,
+) -> Result<(), (u16, &'static str)> {
+    // A browser page can reach 127.0.0.1 too. It always announces itself
+    // with an Origin header, and after DNS rebinding its Host is not ours.
+    if request.header("origin").is_some() {
+        return Err((403, "Cross-origin requests are not allowed"));
+    }
+    let host = request.header("host").unwrap_or_default();
+    let expected_hosts = [
+        format!("127.0.0.1:{}", access.port),
+        format!("localhost:{}", access.port),
+    ];
+    if !expected_hosts
+        .iter()
+        .any(|expected| host.eq_ignore_ascii_case(expected))
+    {
+        return Err((403, "Unexpected Host header"));
+    }
+
+    let presented = request.header("x-api-key").or_else(|| {
+        request.header("authorization").and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+        })
+    });
+    match presented {
+        Some(token) if constant_time_eq(token.as_bytes(), access.token.as_bytes()) => Ok(()),
+        _ => Err((401, "Missing or invalid proxy credentials")),
+    }
 }
 
 async fn handle_connection(
     mut stream: TcpStream,
     credential: Arc<OpenAiProxyCredential>,
+    access: Arc<ProxyAccess>,
 ) -> Result<(), String> {
     let request = read_http_request(&mut stream).await?;
+    if let Err((status, message)) = authorize_request(&request, &access) {
+        let response = json_response(
+            status,
+            &json!({
+                "type": "error",
+                "error": {
+                    "type": if status == 401 { "authentication_error" } else { "permission_error" },
+                    "message": message,
+                },
+            }),
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .map_err(|err| format!("Failed to write proxy rejection: {}", err))?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
     let path = request_path_without_query(&request.path);
     if request.method == "POST" && is_messages_path(path) {
         match handle_messages_to_stream(&request, &credential, &mut stream).await {
@@ -96,7 +204,18 @@ async fn handle_connection(
 struct HttpRequest {
     method: String,
     path: String,
+    /// Header names are stored lower-cased.
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
@@ -134,10 +253,14 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String
         .ok_or_else(|| "Proxy request is missing path".to_string())?
         .to_string();
 
-    let content_length = lines
+    let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    let content_length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
         .unwrap_or(0);
 
     let body_start = header_end + 4;
@@ -154,7 +277,12 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String
     }
     body.truncate(content_length);
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -378,6 +506,8 @@ fn http_response(status: u16, content_type: &str, body: &str) -> String {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         502 => "Bad Gateway",
         _ => "Internal Server Error",
@@ -408,6 +538,161 @@ fn _assert_local_addr(_: SocketAddr) {}
 mod tests {
     use super::transformers::ProxyTransformerChain;
     use super::*;
+
+    fn test_credential() -> OpenAiProxyCredential {
+        OpenAiProxyCredential {
+            api_key: "sk-upstream-secret".to_string(),
+            // Nothing listens here: an authorized request fails upstream
+            // (502) instead of reaching a real provider.
+            base_url: "http://127.0.0.1:9".to_string(),
+            model: "test-model".to_string(),
+            transformers: Vec::new(),
+            model_transformers: Vec::new(),
+        }
+    }
+
+    /// Send one raw HTTP request and return the status code.
+    async fn raw_request(url: &str, request: String) -> Result<u16, String> {
+        let addr = url.trim_start_matches("http://");
+        let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .map_err(|e| e.to_string())?;
+        String::from_utf8_lossy(&response)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse::<u16>().ok())
+            .ok_or_else(|| "No HTTP status in proxy response".to_string())
+    }
+
+    fn get_root(url: &str, extra_headers: &str) -> String {
+        let host = url.trim_start_matches("http://");
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\n{extra_headers}\r\n")
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_requests_without_the_session_token() -> Result<(), String> {
+        let proxy = start_openai_anthropic_proxy(test_credential()).await?;
+
+        assert_eq!(
+            raw_request(&proxy.url, get_root(&proxy.url, "")).await?,
+            401
+        );
+        assert_eq!(
+            raw_request(&proxy.url, get_root(&proxy.url, "x-api-key: wrong\r\n")).await?,
+            401
+        );
+        // The placeholder key used before tokens existed must not work.
+        assert_eq!(
+            raw_request(
+                &proxy.url,
+                get_root(&proxy.url, "x-api-key: claude-prism-local-proxy\r\n")
+            )
+            .await?,
+            401
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_accepts_the_session_token_in_either_header() -> Result<(), String> {
+        let proxy = start_openai_anthropic_proxy(test_credential()).await?;
+        let api_key = format!("X-Api-Key: {}\r\n", proxy.token);
+        let bearer = format!("Authorization: Bearer {}\r\n", proxy.token);
+
+        assert_eq!(
+            raw_request(&proxy.url, get_root(&proxy.url, &api_key)).await?,
+            200
+        );
+        assert_eq!(
+            raw_request(&proxy.url, get_root(&proxy.url, &bearer)).await?,
+            200
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_browser_and_rebinding_requests() -> Result<(), String> {
+        let proxy = start_openai_anthropic_proxy(test_credential()).await?;
+        let auth = format!("x-api-key: {}\r\n", proxy.token);
+
+        let cross_origin = get_root(
+            &proxy.url,
+            &format!("{auth}Origin: https://evil.example\r\n"),
+        );
+        assert_eq!(raw_request(&proxy.url, cross_origin).await?, 403);
+
+        let rebound = format!("GET / HTTP/1.1\r\nHost: evil.example\r\n{auth}\r\n");
+        assert_eq!(raw_request(&proxy.url, rebound).await?, 403);
+
+        let no_host = format!("GET / HTTP/1.1\r\n{auth}\r\n");
+        assert_eq!(raw_request(&proxy.url, no_host).await?, 403);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_does_not_forward_unauthenticated_messages() -> Result<(), String> {
+        let proxy = start_openai_anthropic_proxy(test_credential()).await?;
+        let host = proxy.url.trim_start_matches("http://").to_string();
+        let body = r#"{"model":"x","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+        let post = |auth: String| {
+            format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // Rejected before any upstream call is attempted.
+        assert_eq!(raw_request(&proxy.url, post(String::new())).await?, 401);
+        // With the token the request is forwarded (and fails upstream here).
+        let auth = format!("x-api-key: {}\r\n", proxy.token);
+        assert_eq!(raw_request(&proxy.url, post(auth)).await?, 502);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_stops_listening_when_dropped() -> Result<(), String> {
+        let proxy = start_openai_anthropic_proxy(test_credential()).await?;
+        let url = proxy.url.clone();
+        let auth = format!("x-api-key: {}\r\n", proxy.token);
+        assert_eq!(raw_request(&url, get_root(&url, &auth)).await?, 200);
+
+        drop(proxy);
+
+        let addr = url.trim_start_matches("http://").to_string();
+        let mut refused = false;
+        for _ in 0..50 {
+            if TcpStream::connect(&addr).await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(refused, "proxy kept listening after its handle was dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_tokens_are_unique_and_long() {
+        let first = new_proxy_token();
+        let second = new_proxy_token();
+        assert_ne!(first, second);
+        assert!(first.len() >= 64);
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
 
     #[test]
     fn recognizes_anthropic_messages_paths_with_query_strings() {

@@ -12,11 +12,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useUvSetupStore } from "@/stores/uv-setup-store";
+import { useWorkspaceTrustStore } from "@/stores/workspace-trust-store";
+import { toast } from "sonner";
 import { ErrorFallback } from "@/components/error-fallback";
 import { createLogger } from "@/lib/debug/logger";
 import { EnvironmentOnboarding } from "@/components/environment-onboarding";
 
 const log = createLogger("app");
+
+const RESTRICTED_MODE_TOAST_ID = "workspace-restricted-mode";
 
 const LazyDebugPage = lazy(() =>
   import("@/components/debug/debug-page").then((m) => ({
@@ -78,6 +82,8 @@ function NativeWindowThemeBridge() {
 function WorkspaceWithClaude() {
   const projectRoot = useDocumentStore((s) => s.projectRoot);
   const initialized = useDocumentStore((s) => s.initialized);
+  const trustStatus = useWorkspaceTrustStore((s) => s.status);
+  const trustedProjectRoot = useWorkspaceTrustStore((s) => s.projectRoot);
   const autoResumedProjectRef = useRef<string | null>(null);
   const chatProjectRef = useRef<string | null>(null);
 
@@ -95,9 +101,43 @@ function WorkspaceWithClaude() {
     useClaudeChatStore.getState().resetForProject(projectRoot ?? null);
   }, [projectRoot]);
 
-  // Auto-setup Python venv when project opens
+  // Ask whether this folder is trusted before anything in it can run code.
+  useEffect(() => {
+    if (!projectRoot) {
+      useWorkspaceTrustStore.getState().reset();
+      return;
+    }
+    void useWorkspaceTrustStore.getState().evaluate(projectRoot);
+  }, [projectRoot]);
+
+  // Keep a visible, actionable notice while the project is restricted.
+  useEffect(() => {
+    if (trustStatus !== "restricted" || trustedProjectRoot !== projectRoot) {
+      toast.dismiss(RESTRICTED_MODE_TOAST_ID);
+      return;
+    }
+    toast.warning("Restricted Mode", {
+      id: RESTRICTED_MODE_TOAST_ID,
+      description:
+        "This project isn't trusted. The assistant can edit files but can't run commands, and project settings and the Python environment are off.",
+      duration: Number.POSITIVE_INFINITY,
+      action: {
+        label: "Trust project",
+        onClick: () => {
+          void useWorkspaceTrustStore.getState().requestTrust();
+        },
+      },
+    });
+    return () => {
+      toast.dismiss(RESTRICTED_MODE_TOAST_ID);
+    };
+  }, [trustStatus, trustedProjectRoot, projectRoot]);
+
+  // Auto-setup Python venv when a trusted project opens. An untrusted folder
+  // may ship its own .venv, and setting it up would run its Python binary.
   useEffect(() => {
     if (!initialized || !projectRoot) return;
+    if (trustStatus !== "trusted" || trustedProjectRoot !== projectRoot) return;
     const uvStore = useUvSetupStore.getState();
     uvStore
       .checkStatus()
@@ -110,7 +150,7 @@ function WorkspaceWithClaude() {
       .catch((err) => {
         log.error("Failed to setup Python venv", { error: String(err) });
       });
-  }, [initialized, projectRoot]);
+  }, [initialized, projectRoot, trustStatus, trustedProjectRoot]);
 
   // Open the most recent chat when entering a project.
   useEffect(() => {

@@ -259,6 +259,12 @@ function ScratchForm({ onBack }: { onBack: () => void }) {
         useClaudeChatStore.getState().setPendingInitialPrompt(prompt);
       }
 
+      // The app created this folder itself, so it starts out trusted. The
+      // backend refuses if the folder already carries anything that runs code.
+      await invoke("trust_created_workspace", { projectPath }).catch((err) => {
+        console.warn("New project was not marked as trusted:", err);
+      });
+
       setLastProjectFolder(projectFolder);
       addRecentProject(projectPath);
       await openProject(projectPath);

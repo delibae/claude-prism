@@ -68,6 +68,9 @@ pub async fn spawn_claude_process(
     tab_id: String,
     stdin_payload: Option<String>,
     provider_metadata: Option<SpawnProviderMetadata>,
+    // Resources that must live exactly as long as the process (e.g. the
+    // local provider proxy). Dropped when the process exits or fails to start.
+    lifetime_guard: Option<Box<dyn std::any::Any + Send>>,
 ) -> Result<(), String> {
     let window_label = window.label().to_string();
     let process_key = process_key(&window_label, &tab_id);
@@ -262,6 +265,7 @@ pub async fn spawn_claude_process(
             false
         };
         drop(processes);
+        drop(lifetime_guard);
 
         let _ = win_wait.emit(
             "claude-complete",

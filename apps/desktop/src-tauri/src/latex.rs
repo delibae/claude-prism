@@ -457,7 +457,15 @@ fn lower_thread_priority() {
 
 // --- Tectonic Compilation ---
 
+/// Reject a main file that escapes the project or would be parsed as an
+/// option by the TeX engine or biber.
+pub(crate) fn validate_main_file(main_file: &str) -> Result<(), String> {
+    crate::path_safety::validate_relative_path(main_file, "main file")
+        .map_err(|e| format!("Compilation failed\n\n{}", e))
+}
+
 pub(crate) fn compile_with_tectonic(work_dir: &Path, main_file: &str) -> Result<(), String> {
+    validate_main_file(main_file)?;
     use tectonic::config::PersistentConfig;
     use tectonic::driver::{OutputFormat, PassSetting, ProcessingSessionBuilder};
     use tectonic::status::NoopStatusBackend;
@@ -676,6 +684,7 @@ fn compile_with_texlive(
     engine: Option<TexEngine>,
     tex_content: &str,
 ) -> Result<(), String> {
+    validate_main_file(main_file)?;
     let engine_name = match engine {
         Some(TexEngine::XeLaTeX) | None => "xelatex",
         Some(TexEngine::Latex) => "pdflatex",
@@ -1010,6 +1019,11 @@ pub async fn compile_latex(
     };
     let _project_guard = project_lock.lock().await;
 
+    // `main_file` is joined onto the build directory and passed to the TeX
+    // engine and biber as an argument: it must stay inside the project and
+    // must not look like a command-line option.
+    validate_main_file(&main_file)?;
+
     let t0 = std::time::Instant::now();
     let use_texlive = use_texlive.unwrap_or(false);
 
@@ -1308,6 +1322,34 @@ pub async fn cleanup_all_builds(state: &LatexCompilerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_main_file_accepts_project_files() {
+        for main_file in ["main.tex", "document.tex", "chapters/thesis.tex"] {
+            assert!(validate_main_file(main_file).is_ok(), "{main_file}");
+        }
+    }
+
+    #[test]
+    fn test_validate_main_file_rejects_escapes_and_options() {
+        for main_file in [
+            "../outside.tex",
+            "/etc/passwd",
+            "-shell-escape",
+            "--shell-escape",
+            "sub/-output-directory=..tex",
+            "",
+        ] {
+            assert!(validate_main_file(main_file).is_err(), "{main_file:?}");
+        }
+    }
+
+    #[test]
+    fn test_compile_entry_points_reject_option_like_main_file() {
+        let dir = std::env::temp_dir();
+        assert!(compile_with_tectonic(&dir, "-shell-escape").is_err());
+        assert!(compile_with_texlive(&dir, "../x.tex", None, "").is_err());
+    }
 
     // --- detect_bib_tool_from_outputs (#116) ---
 
