@@ -1241,26 +1241,25 @@ fn ensure_target_writable(target: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         let home = dirs::home_dir().ok_or("Could not determine home directory")?;
-        let user = std::env::var("USER").unwrap_or_default();
         let claude_dir = home.join(".claude");
 
-        let script = format!(
-            "mkdir -p '{}' && chown -R {} '{}'",
-            target.display(),
-            user,
-            claude_dir.display()
-        );
+        // Elevation exists to repair a root-owned ~/.claude. Never run a
+        // root-level mkdir/chown for a folder outside it (e.g. a project
+        // path, which the caller controls).
+        let has_parent_dir = target
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        if has_parent_dir || !target.starts_with(&claude_dir) {
+            return Err(format!(
+                "Cannot create {}: permission denied",
+                target.display()
+            ));
+        }
 
-        let output = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                &format!(
-                    "do shell script \"{}\" with administrator privileges",
-                    script
-                ),
-            ])
-            .output()
-            .map_err(|e| format!("Failed to run osascript: {}", e))?;
+        let output = crate::elevation::mkdir_chown_with_admin_prompt(
+            std::slice::from_ref(&target.to_path_buf()),
+            &claude_dir,
+        )?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1501,6 +1500,10 @@ pub async fn get_skill_content(
     skill_folder: String,
     project_path: Option<String>,
 ) -> Result<String, String> {
+    // The folder name is joined onto the skills directories and into a
+    // download URL, so it must be a single plain segment.
+    crate::path_safety::validate_path_segment(&skill_folder, "skill folder")?;
+
     // Try local (project-level first, then global)
     let locations: Vec<PathBuf> = match project_path.as_deref() {
         Some(pp) => vec![skills_dir(Some(pp)), skills_dir(None)],
@@ -1578,6 +1581,41 @@ pub async fn get_skill_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_get_skill_content_rejects_path_traversal() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".claude").join("skills"))
+            .map_err(|e| e.to_string())?;
+        // A SKILL.md outside the skills directory must not be readable.
+        let secret_dir = dir.path().join("secret");
+        std::fs::create_dir_all(&secret_dir).map_err(|e| e.to_string())?;
+        std::fs::write(secret_dir.join("SKILL.md"), "top secret").map_err(|e| e.to_string())?;
+
+        for folder in ["../../../secret", "..", "a/b", "/etc", "", "-x"] {
+            let result = get_skill_content(
+                folder.to_string(),
+                Some(project.to_string_lossy().to_string()),
+            )
+            .await;
+            assert!(result.is_err(), "skill folder {folder:?} was accepted");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_ensure_target_writable_never_elevates_outside_claude_dir() {
+        // An uncreatable path outside ~/.claude must fail without reaching
+        // the administrator prompt.
+        let result = ensure_target_writable(Path::new("/dev/null/project/.claude/skills"));
+        let error = result.err().unwrap_or_default();
+        assert!(
+            error.contains("permission denied"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     fn test_skills_dir_global() {

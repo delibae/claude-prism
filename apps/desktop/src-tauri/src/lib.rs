@@ -3,11 +3,15 @@
 mod anthropic_proxy;
 mod claude;
 mod claude_process;
+#[cfg(not(target_os = "windows"))]
+mod elevation;
 mod history;
 mod latex;
+mod path_safety;
 mod skills;
 mod slash_commands;
 mod uv;
+mod workspace_trust;
 mod zotero;
 
 use std::path::Path;
@@ -652,6 +656,10 @@ pub fn run() {
             uv::setup_project_venv,
             uv::uv_add_packages,
             uv::uv_run_command,
+            workspace_trust::get_workspace_trust,
+            workspace_trust::request_workspace_trust,
+            workspace_trust::trust_created_workspace,
+            workspace_trust::revoke_workspace_trust,
             get_system_info,
             open_debug_window,
         ])

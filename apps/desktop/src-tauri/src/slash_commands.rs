@@ -1,3 +1,4 @@
+use crate::path_safety::{ensure_within, validate_path_segment};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -438,6 +439,16 @@ pub async fn slash_command_save(
     if name.is_empty() {
         return Err("Command name cannot be empty".to_string());
     }
+    // `name` and `namespace` become path segments under the commands
+    // directory; they must not be able to climb out of it.
+    validate_path_segment(&name, "command name")?;
+    let namespace_segments: Vec<&str> = namespace
+        .as_deref()
+        .map(|ns| ns.split(':').collect())
+        .unwrap_or_default();
+    for segment in &namespace_segments {
+        validate_path_segment(segment, "command namespace")?;
+    }
 
     if !["project", "user"].contains(&scope.as_str()) {
         return Err("Invalid scope. Must be 'project' or 'user'".to_string());
@@ -457,13 +468,13 @@ pub async fn slash_command_save(
     };
 
     let mut file_path = base_dir.clone();
-    if let Some(ns) = &namespace {
-        for component in ns.split(':') {
-            file_path = file_path.join(component);
-        }
+    for segment in &namespace_segments {
+        file_path = file_path.join(segment);
     }
 
     fs::create_dir_all(&file_path).map_err(|e| format!("Failed to create directories: {}", e))?;
+    // Catches a symlinked namespace folder that points outside the base.
+    ensure_within(&base_dir, &file_path, "a command folder")?;
 
     file_path = file_path.join(format!("{}.md", name));
 
@@ -977,6 +988,78 @@ mod tests {
             .join("test-cmd.md");
         assert!(file.exists());
         assert_eq!(fs::read_to_string(&file).unwrap(), "Do something");
+    }
+
+    #[tokio::test]
+    async fn test_slash_command_save_rejects_path_traversal() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+        let project_path = project.to_string_lossy().to_string();
+
+        let save = |name: &str, namespace: Option<&str>| {
+            slash_command_save(
+                "project".into(),
+                name.to_string(),
+                namespace.map(str::to_string),
+                "payload".into(),
+                None,
+                vec![],
+                Some(project_path.clone()),
+            )
+        };
+
+        for name in [
+            "../../../escaped",
+            "..",
+            "sub/escaped",
+            "/tmp/escaped",
+            "-x",
+        ] {
+            assert!(
+                save(name, None).await.is_err(),
+                "name {name:?} was accepted"
+            );
+        }
+        for namespace in ["..", "../..", "a:..:b", "a/b", ""] {
+            assert!(
+                save("ok", Some(namespace)).await.is_err(),
+                "namespace {namespace:?} was accepted"
+            );
+        }
+
+        // Nothing may have been written outside the project's commands dir.
+        assert!(!dir.path().join("escaped.md").exists());
+        assert!(!project.join("escaped.md").exists());
+        assert!(!project.join(".claude").join("escaped.md").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_slash_command_save_rejects_symlinked_namespace() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        let commands = project.join(".claude").join("commands");
+        fs::create_dir_all(&commands).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&outside).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&outside, commands.join("link")).map_err(|e| e.to_string())?;
+
+        let result = slash_command_save(
+            "project".into(),
+            "cmd".into(),
+            Some("link".into()),
+            "payload".into(),
+            None,
+            vec![],
+            Some(project.to_string_lossy().to_string()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!outside.join("cmd.md").exists());
+        Ok(())
     }
 
     #[tokio::test]
